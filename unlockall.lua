@@ -147,19 +147,24 @@ local function loadConfig()
 end
 
 -- ==========================================================
--- HACK-SIDED LAYER
--- Publishes your fake loadout to a relay keyed by JobId/UserId
--- and renders everyone else's. Vanilla players still won't see it.
+-- HACK-SIDED LAYER (relay v2)
+-- Publishes your fake loadout keyed by JobId_UserId and renders peers.
+-- Needs an executor with a real request()/http_request(); GET-only = read-only.
+-- Point getgenv().UNLOCK_RELAY at your own kvdb bucket to dodge rate limits.
 -- ==========================================================
 local RELAY = (getgenv().UNLOCK_RELAY) or "https://kvdb.io/Y9ZH8T6QtvibAUcaqxvQwe"
 local ROOM  = (game.JobId ~= "" and game.JobId or tostring(game.PlaceId))
-local POLL_INTERVAL = 8
+local KEY_PREFIX = ROOM .. "_"
+local POLL_INTERVAL = 20
+local HEARTBEAT = 150
 local STALE_AFTER = 300
 
-local NET = {}                                      -- [userId] = {data = {...}, rev = n, v = "x.y.z"}
-local lastUsed = setmetatable({}, {__mode = "k"})   -- [player] = weaponName
+local NET = {}
+local lastUsed = setmetatable({}, {__mode = "k"})
+local peerCount = 0
+local lastPollOk, lastWriteOk, lastCode = nil, nil, nil
 
-local httpRequest
+local httpRequest, GET_ONLY
 do
     local fn = (syn and syn.request) or (http and http.request) or http_request or request
     if fn then
@@ -169,9 +174,10 @@ do
             return nil
         end
     elseif game.HttpGet then
+        GET_ONLY = true
         httpRequest = function(o)
             local ok, r = pcall(game.HttpGet, game, o.Url)
-            if ok and r then return {Body = r, Success = true} end
+            if ok and r then return {Body = r, Success = true, StatusCode = 200} end
             return nil
         end
     end
@@ -181,7 +187,11 @@ local function relayReady()
     return httpRequest ~= nil and type(RELAY) == "string" and RELAY:sub(1, 8) == "https://"
 end
 
--- ===== VERSION BADGE =====
+local function statusCode(r)
+    return r and (tonumber(r.StatusCode) or (r.Success and 200 or 0)) or nil
+end
+
+-- ===== BADGE =====
 local peerRows, peerList, peerHeader, statusLine, badge
 
 local function guiParent()
@@ -203,23 +213,34 @@ end
 
 local function paintStatus()
     if not statusLine then return end
-    local good = relayReady() and httpRequest ~= nil
-    statusLine.Text = string.format("%s | %s | lite %s\njob %s",
-        relayReady() and "relay ON" or "relay OFF",
-        httpRequest and "http OK" or "NO HTTP",
-        LITE and "ON" or "off",
-        ROOM:sub(1, 8))
+    local write
+    if not httpRequest then
+        write = "NO HTTP FUNCTION"
+    elseif GET_ONLY then
+        write = "READ-ONLY (executor has no request())"
+    elseif lastWriteOk == false then
+        write = "write FAILED " .. tostring(lastCode or "?")
+    elseif lastWriteOk then
+        write = "write OK"
+    else
+        write = "write untested"
+    end
+    local pollTxt = lastPollOk == nil and "poll --"
+        or (lastPollOk and "poll OK" or ("poll FAIL " .. tostring(lastCode or "?")))
+    statusLine.Text = string.format("%s | %s\npeers %d | job %s", write, pollTxt, peerCount, ROOM:sub(1, 8))
+    local good = (not GET_ONLY) and lastWriteOk ~= false and lastPollOk ~= false
     statusLine.TextColor3 = good and Color3.fromRGB(150, 220, 160) or Color3.fromRGB(230, 150, 150)
 end
 
 local function syncPeers()
     if not peerList then return end
-    local seen, count = {}, 0
+    local seen = {}
+    peerCount = 0
     for id, entry in pairs(NET) do
         local plr = plrs:GetPlayerByUserId(id)
         if plr then
             seen[id] = true
-            count = count + 1
+            peerCount = peerCount + 1
             local row = peerRows[id]
             if not row then
                 row = new("TextLabel", {
@@ -247,7 +268,7 @@ local function syncPeers()
     for id, row in pairs(peerRows) do
         if not seen[id] then row:Destroy() peerRows[id] = nil end
     end
-    peerHeader.Text = "peers: " .. count
+    if peerHeader then peerHeader.Text = "peers: " .. peerCount end
 end
 
 local function buildBadge()
@@ -259,9 +280,8 @@ local function buildBadge()
             DisplayOrder = 9999,
             ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
         }, guiParent())
-
         local frame = new("Frame", {
-            Size = UDim2.fromOffset(224, 132),
+            Size = UDim2.fromOffset(224, 150),
             Position = UDim2.new(1, -244, 0, 12),
             BackgroundColor3 = Color3.fromRGB(16, 16, 20),
             BackgroundTransparency = 0.08,
@@ -270,7 +290,6 @@ local function buildBadge()
         badge = frame
         new("UICorner", {CornerRadius = UDim.new(0, 8)}, frame)
         new("UIStroke", {Color = Color3.fromRGB(60, 60, 72), Thickness = 1}, frame)
-
         local head = new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1}, frame)
         new("TextLabel", {
             Size = UDim2.new(1, -52, 1, 0),
@@ -291,22 +310,20 @@ local function buildBadge()
             TextColor3 = Color3.fromRGB(130, 130, 145),
             Text = BUILD,
         }, head)
-
         statusLine = new("TextLabel", {
-            Size = UDim2.new(1, -16, 0, 30),
+            Size = UDim2.new(1, -16, 0, 32),
             Position = UDim2.fromOffset(8, 26),
             BackgroundTransparency = 1,
             Font = Enum.Font.Code,
-            TextSize = 10,
+            TextSize = 9,
             TextWrapped = true,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextYAlignment = Enum.TextYAlignment.Top,
             Text = "",
         }, frame)
-
         peerHeader = new("TextLabel", {
             Size = UDim2.new(1, -16, 0, 14),
-            Position = UDim2.fromOffset(8, 58),
+            Position = UDim2.fromOffset(8, 60),
             BackgroundTransparency = 1,
             Font = Enum.Font.Gotham,
             TextSize = 10,
@@ -314,18 +331,15 @@ local function buildBadge()
             TextColor3 = Color3.fromRGB(140, 140, 155),
             Text = "peers: 0",
         }, frame)
-
-        local scroll = new("ScrollingFrame", {
+        peerList = new("ScrollingFrame", {
             Size = UDim2.new(1, -16, 1, -80),
-            Position = UDim2.fromOffset(8, 74),
+            Position = UDim2.fromOffset(8, 76),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
             ScrollBarThickness = 3,
-            CanvasSize = UDim2.new(),
             AutomaticCanvasSize = Enum.AutomaticSize.Y,
         }, frame)
-        peerList = scroll
-        new("UIListLayout", {Padding = UDim.new(0, 2)}, scroll)
+        new("UIListLayout", {Padding = UDim.new(0, 2)}, peerList)
         peerRows = {}
 
         local UIS = game:GetService("UserInputService")
@@ -409,61 +423,105 @@ local function refreshFor(userId)
     end)
 end
 
+local function writeKey(uid, body)
+    return httpRequest({
+        Url = RELAY .. "/" .. KEY_PREFIX .. uid,
+        Method = "PUT",
+        Headers = {["Content-Type"] = "application/json"},
+        Body = HttpService:JSONEncode(body),
+    })
+end
+
 local publishQueued = false
 local function publish()
-    if not relayReady() then return end
+    if not relayReady() or GET_ONLY then return end
     if publishQueued then return end
     publishQueued = true
     task.spawn(function()
         task.wait(0.35)
         publishQueued = false
         publishRev = publishRev + 1
-        httpRequest({
-            Url = RELAY .. "/" .. ROOM .. "/" .. player.UserId,
-            Method = "PUT",
-            Headers = {["Content-Type"] = "application/json"},
-            Body = HttpService:JSONEncode({name = player.Name, at = os.time(), rev = publishRev, v = VERSION, weapons = serializePlayer()}),
+        local r = writeKey(player.UserId, {
+            name = player.Name, at = os.time(), rev = publishRev, v = VERSION, weapons = serializePlayer()
         })
+        lastCode = statusCode(r)
+        lastWriteOk = lastCode ~= nil and lastCode < 400
+        paintStatus()
     end)
 end
 
 local function poll()
-    if not relayReady() then return end
-    local r = httpRequest({Url = RELAY .. "/" .. ROOM, Method = "GET"})
-    if not r or not r.Body or r.Body == "" then return end
+    if not relayReady() then paintStatus() return end
+    local r = httpRequest({
+        Url = RELAY .. "/?prefix=" .. HttpService:UrlEncode(KEY_PREFIX) .. "&values=true&format=json&limit=200",
+        Method = "GET",
+        Headers = {["Accept"] = "application/json"},
+    })
+    lastCode = statusCode(r)
+    if not r or not r.Body or r.Body == "" or (lastCode and lastCode >= 400) then
+        lastPollOk = false
+        paintStatus()
+        return
+    end
     local ok, tbl = pcall(HttpService.JSONDecode, HttpService, r.Body)
-    if not ok or type(tbl) ~= "table" then return end
-    local now = os.time()
-    for uid, manifest in pairs(tbl) do
-        local id = tonumber(uid) or uid
-        if id ~= player.UserId and type(manifest) == "table" then
-            local prev = NET[id]
-            if (now - (tonumber(manifest.at) or 0)) > STALE_AFTER or not plrs:GetPlayerByUserId(id) then
-                NET[id] = nil
-            elseif not prev or prev.rev ~= (manifest.rev or 0) then
-                local decoded = decodeManifest(manifest)
-                NET[id] = {data = decoded, rev = manifest.rev or 0, v = manifest.v}
-                if prev then refreshFor(id) end
+    if not ok or type(tbl) ~= "table" then
+        lastPollOk = false
+        paintStatus()
+        return
+    end
+    lastPollOk = true
+    local seen, now = {}, os.time()
+    for _, pair in ipairs(tbl) do
+        if type(pair) == "table" and type(pair[1]) == "string" then
+            local id = tonumber(pair[1]:sub(#KEY_PREFIX + 1))
+            local manifest = pair[2]
+            if type(manifest) == "string" then
+                local ok2, dec = pcall(HttpService.JSONDecode, HttpService, manifest)
+                if ok2 then manifest = dec end
+            end
+            if id and id ~= player.UserId and type(manifest) == "table" then
+                seen[id] = true
+                local prev = NET[id]
+                if (now - (tonumber(manifest.at) or 0)) > STALE_AFTER then
+                    NET[id] = nil
+                elseif not prev or prev.rev ~= (manifest.rev or 0) then
+                    NET[id] = {data = decodeManifest(manifest), rev = manifest.rev or 0, v = manifest.v}
+                    if prev then refreshFor(id) end
+                end
             end
         end
+    end
+    for id in pairs(NET) do
+        if not seen[id] then NET[id] = nil end
     end
     paintStatus()
     syncPeers()
 end
 
 task.spawn(function()
+    task.wait(2)
     while true do
-        pcall(poll)
+        local ok = pcall(poll)
+        if not ok or lastPollOk == false or lastCode == 429 then
+            task.wait(lastCode == 429 and 45 or 5)
+        end
         task.wait(POLL_INTERVAL)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(HEARTBEAT)
+        pcall(publish)
     end
 end)
 
 plrs.PlayerRemoving:Connect(function(plr)
     NET[plr.UserId] = nil
     syncPeers()
-    if not relayReady() then return end
+    if not relayReady() or GET_ONLY then return end
     pcall(function()
-        httpRequest({Url = RELAY .. "/" .. ROOM .. "/" .. plr.UserId, Method = "DELETE"})
+        httpRequest({Url = RELAY .. "/" .. KEY_PREFIX .. plr.UserId, Method = "DELETE"})
     end)
 end)
 -- ==========================================================
