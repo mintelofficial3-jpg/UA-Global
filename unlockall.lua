@@ -74,6 +74,9 @@ local player = Players.LocalPlayer
 local playerScripts = player.PlayerScripts
 local controllers = playerScripts.Controllers
 local LITE = getgenv().UA_LITE == true
+local VERSION = "1.1.0"
+local BUILD = "2026-12-27"
+getgenv().UA_VERSION = VERSION
 local FighterController
 local ReplicatedClass
 local EnumLibrary = require(ReplicatedStorage.Modules:WaitForChild("EnumLibrary", 10))
@@ -153,7 +156,7 @@ local ROOM  = (game.JobId ~= "" and game.JobId or tostring(game.PlaceId))
 local POLL_INTERVAL = 8
 local STALE_AFTER = 300
 
-local NET = {}                                      -- [userId] = {data = {...}, rev = n}
+local NET = {}                                      -- [userId] = {data = {...}, rev = n, v = "x.y.z"}
 local lastUsed = setmetatable({}, {__mode = "k"})   -- [player] = weaponName
 
 local httpRequest
@@ -177,6 +180,181 @@ end
 local function relayReady()
     return httpRequest ~= nil and type(RELAY) == "string" and RELAY:sub(1, 8) == "https://"
 end
+
+-- ===== VERSION BADGE =====
+local peerRows, peerList, peerHeader, statusLine, badge
+
+local function guiParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then return cg end
+    return player:WaitForChild("PlayerGui")
+end
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local function paintStatus()
+    if not statusLine then return end
+    local good = relayReady() and httpRequest ~= nil
+    statusLine.Text = string.format("%s | %s | lite %s\njob %s",
+        relayReady() and "relay ON" or "relay OFF",
+        httpRequest and "http OK" or "NO HTTP",
+        LITE and "ON" or "off",
+        ROOM:sub(1, 8))
+    statusLine.TextColor3 = good and Color3.fromRGB(150, 220, 160) or Color3.fromRGB(230, 150, 150)
+end
+
+local function syncPeers()
+    if not peerList then return end
+    local seen, count = {}, 0
+    for id, entry in pairs(NET) do
+        local plr = plrs:GetPlayerByUserId(id)
+        if plr then
+            seen[id] = true
+            count = count + 1
+            local row = peerRows[id]
+            if not row then
+                row = new("TextLabel", {
+                    Size = UDim2.new(1, 0, 0, 13),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.Code,
+                    TextSize = 10,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                }, peerList)
+                peerRows[id] = row
+            end
+            local their = entry.v
+            if their == nil then
+                row.Text = plr.Name .. "  pre-stamp"
+                row.TextColor3 = Color3.fromRGB(205, 175, 120)
+            elseif their ~= VERSION then
+                row.Text = plr.Name .. "  v" .. tostring(their)
+                row.TextColor3 = Color3.fromRGB(235, 130, 130)
+            else
+                row.Text = plr.Name .. "  v" .. their
+                row.TextColor3 = Color3.fromRGB(150, 210, 160)
+            end
+        end
+    end
+    for id, row in pairs(peerRows) do
+        if not seen[id] then row:Destroy() peerRows[id] = nil end
+    end
+    peerHeader.Text = "peers: " .. count
+end
+
+local function buildBadge()
+    return pcall(function()
+        local gui = new("ScreenGui", {
+            Name = "UAGlobalBadge",
+            ResetOnSpawn = false,
+            IgnoreGuiInset = true,
+            DisplayOrder = 9999,
+            ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        }, guiParent())
+
+        local frame = new("Frame", {
+            Size = UDim2.fromOffset(224, 132),
+            Position = UDim2.new(1, -244, 0, 12),
+            BackgroundColor3 = Color3.fromRGB(16, 16, 20),
+            BackgroundTransparency = 0.08,
+            BorderSizePixel = 0,
+        }, gui)
+        badge = frame
+        new("UICorner", {CornerRadius = UDim.new(0, 8)}, frame)
+        new("UIStroke", {Color = Color3.fromRGB(60, 60, 72), Thickness = 1}, frame)
+
+        local head = new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1}, frame)
+        new("TextLabel", {
+            Size = UDim2.new(1, -52, 1, 0),
+            Position = UDim2.fromOffset(8, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = Color3.fromRGB(235, 235, 245),
+            Text = "UA-Global  " .. VERSION,
+        }, head)
+        new("TextLabel", {
+            Size = UDim2.new(0, 44, 1, 0),
+            Position = UDim2.new(1, -46, 0, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Gotham,
+            TextSize = 10,
+            TextColor3 = Color3.fromRGB(130, 130, 145),
+            Text = BUILD,
+        }, head)
+
+        statusLine = new("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 30),
+            Position = UDim2.fromOffset(8, 26),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Code,
+            TextSize = 10,
+            TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top,
+            Text = "",
+        }, frame)
+
+        peerHeader = new("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 14),
+            Position = UDim2.fromOffset(8, 58),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Gotham,
+            TextSize = 10,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = Color3.fromRGB(140, 140, 155),
+            Text = "peers: 0",
+        }, frame)
+
+        local scroll = new("ScrollingFrame", {
+            Size = UDim2.new(1, -16, 1, -80),
+            Position = UDim2.fromOffset(8, 74),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ScrollBarThickness = 3,
+            CanvasSize = UDim2.new(),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        }, frame)
+        peerList = scroll
+        new("UIListLayout", {Padding = UDim.new(0, 2)}, scroll)
+        peerRows = {}
+
+        local UIS = game:GetService("UserInputService")
+        local dragging, dragStart, startPos
+        head.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging, dragStart, startPos = true, input.Position, frame.Position
+            end
+        end)
+        UIS.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - dragStart
+                frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end)
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+        UIS.InputBegan:Connect(function(input, gp)
+            if gp then return end
+            if input.KeyCode == Enum.KeyCode.RightShift and badge then
+                badge.Visible = not badge.Visible
+            end
+        end)
+    end)
+end
+-- ===== END BADGE =====
 
 local function getEquipped(plr, weaponName)
     if not plr then return nil end
@@ -244,7 +422,7 @@ local function publish()
             Url = RELAY .. "/" .. ROOM .. "/" .. player.UserId,
             Method = "PUT",
             Headers = {["Content-Type"] = "application/json"},
-            Body = HttpService:JSONEncode({name = player.Name, at = os.time(), rev = publishRev, weapons = serializePlayer()}),
+            Body = HttpService:JSONEncode({name = player.Name, at = os.time(), rev = publishRev, v = VERSION, weapons = serializePlayer()}),
         })
     end)
 end
@@ -264,11 +442,13 @@ local function poll()
                 NET[id] = nil
             elseif not prev or prev.rev ~= (manifest.rev or 0) then
                 local decoded = decodeManifest(manifest)
-                NET[id] = {data = decoded, rev = manifest.rev or 0}
+                NET[id] = {data = decoded, rev = manifest.rev or 0, v = manifest.v}
                 if prev then refreshFor(id) end
             end
         end
     end
+    paintStatus()
+    syncPeers()
 end
 
 task.spawn(function()
@@ -280,6 +460,7 @@ end)
 
 plrs.PlayerRemoving:Connect(function(plr)
     NET[plr.UserId] = nil
+    syncPeers()
     if not relayReady() then return end
     pcall(function()
         httpRequest({Url = RELAY .. "/" .. ROOM .. "/" .. plr.UserId, Method = "DELETE"})
@@ -533,5 +714,7 @@ if not LITE then
 end
 
 loadConfig()
-print("http:", httpRequest ~= nil, "relay:", relayReady(), "lite:", LITE, "jobid:", game.JobId)
+if not buildBadge() then warn("badge failed to build") end
+paintStatus()
+syncPeers()
 publish()
