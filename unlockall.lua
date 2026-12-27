@@ -42,7 +42,9 @@ setreadonly(mt, true)
 
 local ls3 = rf:WaitForChild("LocalScript3", 10)
 local c = 0
+local scanStart = os.clock()
 for _, f in getgc(false) do
+if os.clock() - scanStart > 1.5 then break end
 if typeof(f) == "function" then
 local ok, e = pcall(getfenv, f)
 if ok and e then
@@ -52,7 +54,7 @@ local ok2, cs = pcall(debug.getconstants, f)
 if ok2 then
 for _, k in cs do
 if typeof(k) == "string" and (k:find("TakeTheL") or k:find("ban") or k:find("kick")) then
-hookfunction(f, function() end)
+pcall(hookfunction, f, function() end)
 c = c + 1
 break
 end
@@ -62,6 +64,7 @@ end
 end
 end
 end
+print("bypass hooks:", c)
 
 -- stupid unlock all below --
 local Players = game:GetService("Players")
@@ -70,6 +73,9 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local playerScripts = player.PlayerScripts
 local controllers = playerScripts.Controllers
+local LITE = getgenv().UA_LITE == true
+local FighterController
+local ReplicatedClass
 local EnumLibrary = require(ReplicatedStorage.Modules:WaitForChild("EnumLibrary", 10))
 if EnumLibrary then EnumLibrary:WaitForEnumBuilder() end
 local CosmeticLibrary = require(ReplicatedStorage.Modules:WaitForChild("CosmeticLibrary", 10))
@@ -78,6 +84,9 @@ local DataController = require(controllers:WaitForChild("PlayerDataController", 
 local equipped, favorites = {}, {}
 local constructingWeapon, viewingProfile = nil, nil
 local lastUsedWeapon = nil
+local imageCache = {}
+local inventoryProxy
+local publishRev = 0
 
 local function cloneCosmetic(name, cosmeticType, options)
     local base = CosmeticLibrary.Cosmetics[name]
@@ -139,10 +148,12 @@ end
 -- Publishes your fake loadout to a relay keyed by JobId/UserId
 -- and renders everyone else's. Vanilla players still won't see it.
 -- ==========================================================
-local RELAY = "https://kvdb.io/Y9ZH8T6QtvibAUcaqxvQwe" -- <- see setup note below
+local RELAY = (getgenv().UNLOCK_RELAY) or "https://kvdb.io/Y9ZH8T6QtvibAUcaqxvQwe"
 local ROOM  = (game.JobId ~= "" and game.JobId or tostring(game.PlaceId))
+local POLL_INTERVAL = 8
+local STALE_AFTER = 300
 
-local NET = {}                                      -- [userId] = {data = {...}, key = "..."}
+local NET = {}                                      -- [userId] = {data = {...}, rev = n}
 local lastUsed = setmetatable({}, {__mode = "k"})   -- [player] = weaponName
 
 local httpRequest
@@ -163,8 +174,8 @@ do
     end
 end
 
-local relayReady = function()
-    return httpRequest and RELAY and not RELAY:find("Y9ZH8T6QtvibAUcaqxvQwe")
+local function relayReady()
+    return httpRequest ~= nil and type(RELAY) == "string" and RELAY:sub(1, 8) == "https://"
 end
 
 local function getEquipped(plr, weaponName)
@@ -205,17 +216,6 @@ local function decodeManifest(manifest)
     return out
 end
 
-local function manifestKey(m)
-    local parts = {}
-    for w, cs in pairs(m) do
-        for t, d in pairs(cs) do
-            parts[#parts + 1] = w .. "/" .. t .. "/" .. tostring(d.Name) .. "/" .. tostring(d.Seed) .. "/" .. tostring(d.Inverted)
-        end
-    end
-    table.sort(parts)
-    return table.concat(parts, "|")
-end
-
 local function refreshFor(userId)
     local plr = plrs:GetPlayerByUserId(userId)
     if not plr or not FighterController then return end
@@ -239,11 +239,12 @@ local function publish()
     task.spawn(function()
         task.wait(0.35)
         publishQueued = false
+        publishRev = publishRev + 1
         httpRequest({
             Url = RELAY .. "/" .. ROOM .. "/" .. player.UserId,
             Method = "PUT",
             Headers = {["Content-Type"] = "application/json"},
-            Body = HttpService:JSONEncode({name = player.Name, at = os.time(), weapons = serializePlayer()}),
+            Body = HttpService:JSONEncode({name = player.Name, at = os.time(), rev = publishRev, weapons = serializePlayer()}),
         })
     end)
 end
@@ -254,14 +255,16 @@ local function poll()
     if not r or not r.Body or r.Body == "" then return end
     local ok, tbl = pcall(HttpService.JSONDecode, HttpService, r.Body)
     if not ok or type(tbl) ~= "table" then return end
+    local now = os.time()
     for uid, manifest in pairs(tbl) do
         local id = tonumber(uid) or uid
         if id ~= player.UserId and type(manifest) == "table" then
-            local decoded = decodeManifest(manifest)
-            local key = manifestKey(decoded)
             local prev = NET[id]
-            NET[id] = {data = decoded, key = key}
-            if not prev or prev.key ~= key then
+            if (now - (tonumber(manifest.at) or 0)) > STALE_AFTER or not plrs:GetPlayerByUserId(id) then
+                NET[id] = nil
+            elseif not prev or prev.rev ~= (manifest.rev or 0) then
+                local decoded = decodeManifest(manifest)
+                NET[id] = {data = decoded, rev = manifest.rev or 0}
                 if prev then refreshFor(id) end
             end
         end
@@ -271,11 +274,12 @@ end
 task.spawn(function()
     while true do
         pcall(poll)
-        task.wait(4)
+        task.wait(POLL_INTERVAL)
     end
 end)
 
 plrs.PlayerRemoving:Connect(function(plr)
+    NET[plr.UserId] = nil
     if not relayReady() then return end
     pcall(function()
         httpRequest({Url = RELAY .. "/" .. ROOM .. "/" .. plr.UserId, Method = "DELETE"})
@@ -295,9 +299,12 @@ local originalGet = DataController.Get
 DataController.Get = function(self, key)
     local data = originalGet(self, key)
     if key == "CosmeticInventory" then
-        local proxy = {}
-        if data then for k, v in pairs(data) do proxy[k] = v end end
-        return setmetatable(proxy, {__index = function() return true end})
+        if not inventoryProxy then
+            local proxy = {}
+            if data then for k, v in pairs(data) do proxy[k] = v end end
+            inventoryProxy = setmetatable(proxy, {__index = function() return true end})
+        end
+        return inventoryProxy
     end
     if key == "FavoritedCosmetics" then
         local result = data and table.clone(data) or {}
@@ -322,8 +329,8 @@ DataController.GetWeaponData = function(self, weaponName)
     return merged
 end
 
-local FighterController
 pcall(function() FighterController = require(controllers:WaitForChild("FighterController", 10)) end)
+pcall(function() ReplicatedClass = require(ReplicatedStorage.Modules.ReplicatedClass) end)
 
 if hookmetamethod then
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
@@ -337,8 +344,11 @@ if hookmetamethod then
         local oldNamecall
         oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
             if getnamecallmethod() ~= "FireServer" then return oldNamecall(self, ...) end
+            if self ~= equipRemote and self ~= favoriteRemote and self ~= useItemRemote then
+                return oldNamecall(self, ...)
+            end
             local args = {...}
-            if useItemRemote and self == useItemRemote then
+            if self == useItemRemote then
                 local objectID = args[1]
                 if FighterController then
                     pcall(function()
@@ -355,6 +365,7 @@ if hookmetamethod then
                         end
                     end)
                 end
+                return oldNamecall(self, ...)
             end
             if self == equipRemote then
                 local weaponName, cosmeticType, cosmeticName, options = args[1], args[2], args[3], args[4] or {}
@@ -378,14 +389,11 @@ if hookmetamethod then
                 end)
                 return
             end
-            if self == favoriteRemote then
-                favorites[args[1]] = favorites[args[1]] or {}
-                favorites[args[1]][args[2]] = args[3] or nil
-                saveConfig()
-                task.spawn(function() pcall(function() DataController.CurrentData:Replicate("FavoritedCosmetics") end) end)
-                return
-            end
-            return oldNamecall(self, ...)
+            favorites[args[1]] = favorites[args[1]] or {}
+            favorites[args[1]][args[2]] = args[3] or nil
+            saveConfig()
+            task.spawn(function() pcall(function() DataController.CurrentData:Replicate("FavoritedCosmetics") end) end)
+            return
         end)
     end
 end
@@ -435,8 +443,7 @@ if viewModelModule then
         local weaponPlayer = clientItem.ClientFighter and clientItem.ClientFighter.Player
         local weaponName = constructing[clientItem] or clientItem.Name
         local cosmetics = getEquipped(weaponPlayer, weaponName)
-        if cosmetics then
-            local ReplicatedClass = require(ReplicatedStorage.Modules.ReplicatedClass)
+        if cosmetics and ReplicatedClass then
             local dataKey = ReplicatedClass:ToEnum("Data")
             replicatedData[dataKey] = replicatedData[dataKey] or {}
             if cosmetics.Skin then replicatedData[dataKey][ReplicatedClass:ToEnum("Skin")] = cosmetics.Skin end
@@ -452,69 +459,79 @@ if viewModelModule then
     end
 end
 
-local originalGetViewModelImage = ItemLibrary.GetViewModelImageFromWeaponData
-ItemLibrary.GetViewModelImageFromWeaponData = function(self, weaponData, highRes)
-    if not weaponData then return originalGetViewModelImage(self, weaponData, highRes) end
-    local weaponName = weaponData.Name
-    local plr = viewingProfile
-    local skin
-    if plr == player then
-        skin = equipped[weaponName] and equipped[weaponName].Skin
-    elseif plr and NET[plr.UserId] then
-        local cosmetics = getEquipped(plr, weaponName)
-        skin = cosmetics and cosmetics.Skin
-        if skin and weaponData.Skin and weaponData.Skin.Name ~= skin.Name then skin = nil end
-    end
-    if skin then
-        local skinInfo = self.ViewModels[skin.Name]
-        if skinInfo then return skinInfo[highRes and "ImageHighResolution" or "Image"] or skinInfo.Image end
-    end
-    return originalGetViewModelImage(self, weaponData, highRes)
-end
-
-pcall(function()
-    local ViewProfile = require(player.PlayerScripts.Modules.Pages.ViewProfile)
-    if ViewProfile and ViewProfile.Fetch then
-        local originalFetch = ViewProfile.Fetch
-        ViewProfile.Fetch = function(self, targetPlayer)
-            viewingProfile = targetPlayer
-            return originalFetch(self, targetPlayer)
+if not LITE then
+    local originalGetViewModelImage = ItemLibrary.GetViewModelImageFromWeaponData
+    ItemLibrary.GetViewModelImageFromWeaponData = function(self, weaponData, highRes)
+        if not weaponData then return originalGetViewModelImage(self, weaponData, highRes) end
+        local weaponName = weaponData.Name
+        local plr = viewingProfile
+        local skin
+        if plr == player then
+            skin = equipped[weaponName] and equipped[weaponName].Skin
+        elseif plr and NET[plr.UserId] then
+            local cosmetics = getEquipped(plr, weaponName)
+            skin = cosmetics and cosmetics.Skin
+            if skin and weaponData.Skin and weaponData.Skin.Name ~= skin.Name then skin = nil end
         end
-    end
-end)
-
-local ClientEntity
-pcall(function() ClientEntity = require(player.PlayerScripts.Modules.ClientReplicatedClasses.ClientEntity) end)
-if ClientEntity and ClientEntity.ReplicateFromServer then
-    local originalReplicateFromServer = ClientEntity.ReplicateFromServer
-    ClientEntity.ReplicateFromServer = function(self, action, ...)
-        if action == "FinisherEffect" then
-            local args = {...}
-            local killerName = args[3]
-            local decodedKiller = killerName
-            if type(killerName) == "userdata" and EnumLibrary and EnumLibrary.FromEnum then
-                local ok, decoded = pcall(EnumLibrary.FromEnum, EnumLibrary, killerName)
-                if ok and decoded then decodedKiller = decoded end
-            end
-            local killer = plrs:FindFirstChild(tostring(decodedKiller))
-            local weapon = killer and lastUsed[killer]
-            local cosmetics = killer and weapon and getEquipped(killer, weapon)
-            if cosmetics and cosmetics.Finisher then
-                local finisherData = cosmetics.Finisher
-                local finisherEnum = finisherData.Enum
-                if not finisherEnum and EnumLibrary then
-                    local ok, result = pcall(EnumLibrary.ToEnum, EnumLibrary, finisherData.Name)
-                    if ok and result then finisherEnum = result end
-                end
-                if finisherEnum then
-                    args[1] = finisherEnum
-                    return originalReplicateFromServer(self, action, unpack(args))
-                end
+        if skin then
+            local cacheKey = skin.Name .. tostring(highRes)
+            local cached = imageCache[cacheKey]
+            if cached then return cached end
+            local skinInfo = self.ViewModels[skin.Name]
+            if skinInfo then
+                local image = skinInfo[highRes and "ImageHighResolution" or "Image"] or skinInfo.Image
+                if image then imageCache[cacheKey] = image end
+                return image
             end
         end
-        return originalReplicateFromServer(self, action, ...)
+        return originalGetViewModelImage(self, weaponData, highRes)
+    end
+
+    pcall(function()
+        local ViewProfile = require(player.PlayerScripts.Modules.Pages.ViewProfile)
+        if ViewProfile and ViewProfile.Fetch then
+            local originalFetch = ViewProfile.Fetch
+            ViewProfile.Fetch = function(self, targetPlayer)
+                viewingProfile = targetPlayer
+                return originalFetch(self, targetPlayer)
+            end
+        end
+    end)
+
+    local ClientEntity
+    pcall(function() ClientEntity = require(player.PlayerScripts.Modules.ClientReplicatedClasses.ClientEntity) end)
+    if ClientEntity and ClientEntity.ReplicateFromServer then
+        local originalReplicateFromServer = ClientEntity.ReplicateFromServer
+        ClientEntity.ReplicateFromServer = function(self, action, ...)
+            if action == "FinisherEffect" then
+                local args = {...}
+                local killerName = args[3]
+                local decodedKiller = killerName
+                if type(killerName) == "userdata" and EnumLibrary and EnumLibrary.FromEnum then
+                    local ok, decoded = pcall(EnumLibrary.FromEnum, EnumLibrary, killerName)
+                    if ok and decoded then decodedKiller = decoded end
+                end
+                local killer = plrs:FindFirstChild(tostring(decodedKiller))
+                local weapon = killer and lastUsed[killer]
+                local cosmetics = killer and weapon and getEquipped(killer, weapon)
+                if cosmetics and cosmetics.Finisher then
+                    local finisherData = cosmetics.Finisher
+                    local finisherEnum = finisherData.Enum
+                    if not finisherEnum and EnumLibrary then
+                        local ok, result = pcall(EnumLibrary.ToEnum, EnumLibrary, finisherData.Name)
+                        if ok and result then finisherEnum = result end
+                    end
+                    if finisherEnum then
+                        args[1] = finisherEnum
+                        return originalReplicateFromServer(self, action, unpack(args))
+                    end
+                end
+            end
+            return originalReplicateFromServer(self, action, ...)
+        end
     end
 end
 
 loadConfig()
+print("http:", httpRequest ~= nil, "relay:", relayReady(), "lite:", LITE, "jobid:", game.JobId)
 publish()
