@@ -74,7 +74,7 @@ local player = Players.LocalPlayer
 local playerScripts = player.PlayerScripts
 local controllers = playerScripts.Controllers
 local LITE = getgenv().UA_LITE == true
-local VERSION = "1.1.0"
+local VERSION = "1.1.1"
 local BUILD = "2026-12-27"
 getgenv().UA_VERSION = VERSION
 local FighterController
@@ -147,12 +147,12 @@ local function loadConfig()
 end
 
 -- ==========================================================
--- HACK-SIDED LAYER (relay v2)
+-- HACK-SIDED LAYER (relay v3)
 -- Publishes your fake loadout keyed by JobId_UserId and renders peers.
 -- Needs an executor with a real request()/http_request(); GET-only = read-only.
--- Point getgenv().UNLOCK_RELAY at your own kvdb bucket to dodge rate limits.
 -- ==========================================================
-local RELAY = (getgenv().UNLOCK_RELAY) or "https://kvdb.io/Y9ZH8T6QtvibAUcaqxvQwe"
+local RELAY = (getgenv().UNLOCK_RELAY) or "https://kvdb.io/6R29CYuXxXmB4q8fyrgnmQ"       -- PASTE
+local RELAY_KEY = (getgenv().UNLOCK_RELAY_KEY) or "4e3e7c5969779477"               -- PASTE
 local ROOM  = (game.JobId ~= "" and game.JobId or tostring(game.PlaceId))
 local KEY_PREFIX = ROOM .. "_"
 local POLL_INTERVAL = 20
@@ -162,7 +162,7 @@ local STALE_AFTER = 300
 local NET = {}
 local lastUsed = setmetatable({}, {__mode = "k"})
 local peerCount = 0
-local lastPollOk, lastWriteOk, lastCode = nil, nil, nil
+local lastPollOk, lastWriteCode, lastPollCode = nil, nil, nil
 
 local httpRequest, GET_ONLY
 do
@@ -187,8 +187,22 @@ local function relayReady()
     return httpRequest ~= nil and type(RELAY) == "string" and RELAY:sub(1, 8) == "https://"
 end
 
+local function relayUrl(path, extra)
+    local u = RELAY .. "/" .. path
+    local parts = {}
+    if RELAY_KEY and RELAY_KEY ~= "" and RELAY_KEY ~= "4e3e7c5969779477" then
+        parts[#parts + 1] = "key=" .. HttpService:UrlEncode(RELAY_KEY)
+    end
+    if extra then parts[#parts + 1] = extra end
+    if #parts > 0 then u = u .. "?" .. table.concat(parts, "&") end
+    return u
+end
+
 local function statusCode(r)
-    return r and (tonumber(r.StatusCode) or (r.Success and 200 or 0)) or nil
+    if not r then return nil end
+    local code = tonumber(r.StatusCode)
+    if code then return code end
+    return r.Success and 200 or 0
 end
 
 -- ===== BADGE =====
@@ -218,17 +232,25 @@ local function paintStatus()
         write = "NO HTTP FUNCTION"
     elseif GET_ONLY then
         write = "READ-ONLY (executor has no request())"
-    elseif lastWriteOk == false then
-        write = "write FAILED " .. tostring(lastCode or "?")
-    elseif lastWriteOk then
+    elseif RELAY:find("PASTE_BUCKET_ID") then
+        write = "no bucket set"
+    elseif lastWriteCode == 403 then
+        write = "write FAILED 403 - bad write key"
+    elseif lastWriteCode == 404 then
+        write = "write FAILED 404 - bad bucket id"
+    elseif lastWriteCode == 0 then
+        write = "write FAILED (network)"
+    elseif lastWriteCode and lastWriteCode >= 400 then
+        write = "write FAILED " .. lastWriteCode
+    elseif lastWriteCode then
         write = "write OK"
     else
         write = "write untested"
     end
     local pollTxt = lastPollOk == nil and "poll --"
-        or (lastPollOk and "poll OK" or ("poll FAIL " .. tostring(lastCode or "?")))
+        or (lastPollOk and "poll OK" or ("poll FAIL " .. tostring(lastPollCode or "?")))
     statusLine.Text = string.format("%s | %s\npeers %d | job %s", write, pollTxt, peerCount, ROOM:sub(1, 8))
-    local good = (not GET_ONLY) and lastWriteOk ~= false and lastPollOk ~= false
+    local good = (not GET_ONLY) and (lastWriteCode ~= nil and lastWriteCode < 400) and lastPollOk ~= false
     statusLine.TextColor3 = good and Color3.fromRGB(150, 220, 160) or Color3.fromRGB(230, 150, 150)
 end
 
@@ -425,7 +447,7 @@ end
 
 local function writeKey(uid, body)
     return httpRequest({
-        Url = RELAY .. "/" .. KEY_PREFIX .. uid,
+        Url = relayUrl(KEY_PREFIX .. uid),
         Method = "PUT",
         Headers = {["Content-Type"] = "application/json"},
         Body = HttpService:JSONEncode(body),
@@ -444,8 +466,7 @@ local function publish()
         local r = writeKey(player.UserId, {
             name = player.Name, at = os.time(), rev = publishRev, v = VERSION, weapons = serializePlayer()
         })
-        lastCode = statusCode(r)
-        lastWriteOk = lastCode ~= nil and lastCode < 400
+        lastWriteCode = statusCode(r) or 0
         paintStatus()
     end)
 end
@@ -453,12 +474,12 @@ end
 local function poll()
     if not relayReady() then paintStatus() return end
     local r = httpRequest({
-        Url = RELAY .. "/?prefix=" .. HttpService:UrlEncode(KEY_PREFIX) .. "&values=true&format=json&limit=200",
+        Url = relayUrl("", "prefix=" .. HttpService:UrlEncode(KEY_PREFIX) .. "&values=true&format=json&limit=200"),
         Method = "GET",
         Headers = {["Accept"] = "application/json"},
     })
-    lastCode = statusCode(r)
-    if not r or not r.Body or r.Body == "" or (lastCode and lastCode >= 400) then
+    lastPollCode = statusCode(r)
+    if not r or not r.Body or r.Body == "" or (lastPollCode and lastPollCode >= 400) then
         lastPollOk = false
         paintStatus()
         return
@@ -502,8 +523,8 @@ task.spawn(function()
     task.wait(2)
     while true do
         local ok = pcall(poll)
-        if not ok or lastPollOk == false or lastCode == 429 then
-            task.wait(lastCode == 429 and 45 or 5)
+        if not ok or lastPollOk == false or lastPollCode == 429 then
+            task.wait(lastPollCode == 429 and 45 or 5)
         end
         task.wait(POLL_INTERVAL)
     end
@@ -521,7 +542,7 @@ plrs.PlayerRemoving:Connect(function(plr)
     syncPeers()
     if not relayReady() or GET_ONLY then return end
     pcall(function()
-        httpRequest({Url = RELAY .. "/" .. KEY_PREFIX .. plr.UserId, Method = "DELETE"})
+        httpRequest({Url = relayUrl(KEY_PREFIX .. plr.UserId), Method = "DELETE"})
     end)
 end)
 -- ==========================================================
